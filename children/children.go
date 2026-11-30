@@ -1,3 +1,4 @@
+// Package children models Ansible inventory child groups and their member hosts.
 package children
 
 import (
@@ -5,87 +6,90 @@ import (
 	"sort"
 )
 
+// allGroup is the special group that holds every host. It must never be listed
+// as a child of itself.
+const allGroup = "all"
+
 var (
-	errChildNotFound error = errors.New("child not found")
-	errChildExists   error = errors.New("child already exists")
+	ErrChildNotFound = errors.New("child not found")
+	ErrChildExists   = errors.New("child already exists")
 )
 
+// Children maps a group name to its Child.
 type Children map[string]Child
 
+// Child is a named group and its set of member hosts.
 type Child struct {
 	Name    string
-	Members map[string]int
+	Members map[string]struct{}
 }
 
+// NewChildren returns an empty Children collection.
 func NewChildren() Children {
-	var c Children = make(map[string]Child)
-	return c
+	return make(Children)
 }
 
-func (children Children) AddChild(childName string) error {
-	_, ok := children[childName]
-	if ok {
-		return errChildExists
+func newChild(name string) Child {
+	return Child{Name: name, Members: make(map[string]struct{})}
+}
+
+// AddChild creates an empty group. It returns ErrChildExists if the group is already present.
+func (c Children) AddChild(name string) error {
+	if _, ok := c[name]; ok {
+		return ErrChildExists
 	}
-	child := new(Child)
-	child.Name = childName
-	child.Members = make(map[string]int)
-	children[childName] = *child
+	c[name] = newChild(name)
 	return nil
 }
 
-// DelChild deletes a Child group from the children map.  If the child does not exist, nothing is done.
-func (children Children) DelChild(childName string) {
-	_, ok := children[childName]
-	if ok {
-		delete(children, childName)
-	}
+// DelChild deletes a group. If the group does not exist, nothing is done.
+func (c Children) DelChild(name string) {
+	delete(c, name)
 }
 
-func (children Children) GetChild(childName string) (Child, error) {
-	child, ok := children[childName]
+// GetChild returns the named group, or ErrChildNotFound.
+func (c Children) GetChild(name string) (Child, error) {
+	child, ok := c[name]
 	if !ok {
-		return child, errChildNotFound
+		return Child{}, ErrChildNotFound
 	}
 	return child, nil
 }
 
-// getAllChildren returns a slice of all the keys in the Children map.
-// The "all" group can be excluded by setting includeAll=false.
-func (children Children) GetAllChildren(includeAll bool) (c []string) {
-	for k := range children {
-		// "all" is special and should not be a child of itself
-		if !includeAll && k == "all" {
+// GetAllChildren returns the sorted names of all groups.
+// The "all" group is excluded when includeAll is false.
+func (c Children) GetAllChildren(includeAll bool) []string {
+	names := make([]string, 0, len(c))
+	for name := range c {
+		if !includeAll && name == allGroup {
 			continue
 		}
-		c = append(c, k)
+		names = append(names, name)
 	}
-	sort.Strings(c)
-	return
+	sort.Strings(names)
+	return names
 }
 
-func (children Children) MemberSlice(childName string) (members []string, err error) {
-	child, ok := children[childName]
+// MemberSlice returns the sorted members of the named group, or ErrChildNotFound.
+func (c Children) MemberSlice(name string) ([]string, error) {
+	child, ok := c[name]
 	if !ok {
-		err = errChildNotFound
-		return
+		return nil, ErrChildNotFound
 	}
-	for k := range child.Members {
-		members = append(members, k)
+	members := make([]string, 0, len(child.Members))
+	for host := range child.Members {
+		members = append(members, host)
 	}
 	sort.Strings(members)
-	return
+	return members, nil
 }
 
-// AddMember adds a member server to a specified Child group.  If the group doesn't exists, it will be created.
-func (children Children) AddMember(childName, hostName string) {
-	var child Child
-	if _, ok := children[childName]; ok {
-		child = children[childName]
-	} else {
-		child.Name = childName
-		child.Members = make(map[string]int)
-		children[childName] = child
+// AddMember adds a host to the named group, creating the group if necessary.
+func (c Children) AddMember(name, host string) {
+	child, ok := c[name]
+	if !ok {
+		child = newChild(name)
+		c[name] = child
 	}
-	child.Members[hostName] = 1
+	child.Members[host] = struct{}{}
 }

@@ -2,11 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"gitlab/prominv/children"
 	"gitlab/prominv/config"
 	"log"
-	"maps"
 	"os"
 	"strings"
 	"time"
@@ -14,156 +14,164 @@ import (
 	"github.com/prometheus/client_golang/api"
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
-	"github.com/tidwall/sjson"
 )
 
-var (
-	cfg *config.Config
-)
+const queryTimeout = 10 * time.Second
 
-// newAPI returns a new instance of the Prometheus v1 API
-func newAPI() v1.API {
-	client, err := api.NewClient(api.Config{
-		Address: cfg.URL,
-	})
-	if err != nil {
-		fmt.Printf("Error creating client: %v\n", err)
-		os.Exit(1)
-	}
-
-	return v1.NewAPI(client)
+// reservedLabels maps Prometheus label names that clash with reserved Ansible
+// variable names to a safe replacement. This list is far from exhaustive!
+var reservedLabels = map[model.LabelName]model.LabelName{
+	"notify":      "notify_team",
+	"environment": "env",
 }
 
-func runPromQL(query string) model.Vector {
-	v1api := newAPI()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	result, warnings, err := v1api.Query(ctx, query, time.Now())
+// queryVector runs an instant PromQL query and returns the resulting vector.
+func queryVector(ctx context.Context, url, query string) (model.Vector, error) {
+	client, err := api.NewClient(api.Config{Address: url})
 	if err != nil {
-		fmt.Printf("Error querying Prometheus at %s: %v\n", cfg.URL, err)
-		os.Exit(1)
+		return nil, fmt.Errorf("creating client: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+
+	result, warnings, err := v1.NewAPI(client).Query(ctx, query, time.Now())
+	if err != nil {
+		return nil, fmt.Errorf("querying Prometheus at %s: %w", url, err)
 	}
 	if len(warnings) > 0 {
-		fmt.Printf("Warnings: %v\n", warnings)
+		// stdout is consumed by Ansible as JSON, so warnings must go to stderr.
+		log.Printf("Warnings: %v", warnings)
 	}
-	if result.Type() != model.ValVector {
-		log.Fatal("Not a vector result")
+
+	vector, ok := result.(model.Vector)
+	if !ok {
+		return nil, fmt.Errorf("expected a vector result, got %s", result.Type())
 	}
-	return result.(model.Vector)
+	return vector, nil
 }
 
-func makeInventory() {
-	children := children.NewChildren()
-	var err error
-	inventory := "{}"
-	inventory, err = sjson.Set(inventory, "_meta", "hostvars")
-	if err != nil {
-		log.Fatal(err)
+// sanitise lowercases s and replaces hyphens, which are invalid in Ansible group names.
+func sanitise(s string) string {
+	return strings.ReplaceAll(strings.ToLower(s), "-", "_")
+}
+
+// groupName builds an Ansible group name in the format <label>_<value>.
+func groupName(label, value string) string {
+	return sanitise(label) + "_" + sanitise(value)
+}
+
+// renameReservedLabels renames any labels that clash with reserved Ansible variables, in place.
+func renameReservedLabels(labels model.Metric) {
+	for from, to := range reservedLabels {
+		if v, ok := labels[from]; ok {
+			labels[to] = v
+			delete(labels, from)
+		}
 	}
-	inventory, err = sjson.Set(inventory, "all", "children")
-	if err != nil {
-		log.Fatal(err)
-	}
-	results := runPromQL(cfg.Query)
-	// In the world of Ansible, some variable names are reserved.  This list is far from exhaustive!
-	labelsReplace := map[string]string{
-		"notify":      "notify_team",
-		"environment": "env",
-	}
-	// isBoolValue will remain true until a non-boolean metric value is identified
+}
+
+// buildInventory converts a Prometheus vector into an Ansible dynamic inventory.
+func buildInventory(cfg *config.Config, vector model.Vector) (map[string]any, error) {
+	groups := children.NewChildren()
+	hostvars := make(map[string]model.Metric)
+
+	// isBoolValue stays true until a metric value other than 0 or 1 is seen.
 	isBoolValue := true
-	// Iterate over the returned metrics
-	for _, result := range results {
-		labels := result.Metric
-		_, ok := labels["instance"]
+
+	for _, sample := range vector {
+		labels := sample.Metric
+		inst, ok := labels["instance"]
 		if !ok {
-			//log.Fatalf("Instance:%s has no instance label", labels["__name__"])
 			continue
 		}
-		instance := string(labels["instance"])
-		// Take a clone of labels to iterate over as it's going to be modified in-situ.
-		for l := range maps.Clone(labels) {
-			replaceWith, ok := labelsReplace[string(l)]
-			if ok {
-				// A label is in the reserved list. Create a replacement and then delete the original.
-				labels[model.LabelName(replaceWith)] = labels[l]
-				delete(labels, l)
-			}
-		}
-		// All instances get added to the "all" child group
-		children.AddMember("all", instance)
-		if err != nil {
-			log.Fatalf("Failed to add %s to the \"all\" group: %v", instance, err)
-		}
-		// Iterate over the GroupBy labels defined in the Config
-		for _, groups := range cfg.Labels.GroupBy {
-			// If there's an "groupBy" label, populate an inventory group for it
-			if groupBy, ok := labels[model.LabelName(groups)]; ok {
-				// Hyphens are an invalid character in Ansible group names.
-				groupBySanitised := strings.ReplaceAll(strings.ToLower(string(groupBy)), "-", "_")
-				groupNameSanitised := strings.ReplaceAll(strings.ToLower(groups), "-", "_")
-				// Make all group names lowercase and in the format <group_name>_<group_name_content>
-				groupName := fmt.Sprintf("%s_%s", groupNameSanitised, groupBySanitised)
-				children.AddMember(groupName, instance)
-			}
-		}
-		// isBoolValue is flag that will remain true providing the query results are all 0 or 1.
-		if isBoolValue {
-			// These conditionals populate "bool0" & "bool1" Child groups if the value of the metric is boolean.
-			switch result.Value {
-			case 0:
-				children.AddMember("bool0", instance)
-			case 1:
-				children.AddMember("bool1", instance)
-			default:
-				// The result is a non-Boolean. The assumption is made that the metric does not meet the 0 or 1
-				// requirement so the associated Child group is deleted and no more instances will be added to it.
-				children.DelChild("bool0")
-				children.DelChild("bool1")
-				isBoolValue = false
-			} // End of Switch
-		} // End of isBoolValue
+		instance := string(inst)
 
-		instanceEscaped := strings.Replace(instance, ".", "\\.", -1)
-		// Delete labels that we don't want to appear within the hostvars map
+		renameReservedLabels(labels)
+
+		// Every instance belongs to the "all" group.
+		groups.AddMember("all", instance)
+
+		// Populate a group for each configured GroupBy label present on the sample.
+		for _, label := range cfg.Labels.GroupBy {
+			if value, ok := labels[model.LabelName(label)]; ok {
+				groups.AddMember(groupName(label, string(value)), instance)
+			}
+		}
+
+		// While every value so far is 0 or 1, populate the "bool0"/"bool1" groups.
+		// On the first non-boolean value, drop both groups for good.
+		if isBoolValue {
+			switch sample.Value {
+			case 0:
+				groups.AddMember("bool0", instance)
+			case 1:
+				groups.AddMember("bool1", instance)
+			default:
+				groups.DelChild("bool0")
+				groups.DelChild("bool1")
+				isBoolValue = false
+			}
+		}
+
+		// Strip labels we don't want exposed as hostvars.
 		for _, l := range cfg.Labels.Delete {
 			delete(labels, model.LabelName(l))
 		}
-		hostvarsKey := fmt.Sprintf("_meta.hostvars.%s", instanceEscaped)
-		inventory, err = sjson.Set(inventory, hostvarsKey, labels)
+		hostvars[instance] = labels
 	}
 
-	// Passing "false" to GetAllChildren causes the "all" group to be excluded.  It shouldn't be a member of itself.
-	inventory, err = sjson.Set(inventory, "all.children", children.GetAllChildren(false))
+	inventory := map[string]any{
+		"_meta": map[string]any{"hostvars": hostvars},
+	}
+
+	for _, name := range groups.GetAllChildren(true) {
+		members, err := groups.MemberSlice(name)
+		if err != nil {
+			return nil, fmt.Errorf("generating member slice for %q: %w", name, err)
+		}
+		group := map[string]any{"hosts": members}
+		if name == "all" {
+			// "all" must not be a child of itself, hence false.
+			group["children"] = groups.GetAllChildren(false)
+		}
+		inventory[name] = group
+	}
+	if _, ok := inventory["all"]; !ok {
+		inventory["all"] = map[string]any{"children": groups.GetAllChildren(false)}
+	}
+
+	return inventory, nil
+}
+
+func run() error {
+	// The config file can only be set via a command line flag or an environment variable.
+	cfg, err := config.ParseConfig(config.GetConfigFilename())
 	if err != nil {
-		log.Fatalf("Failed to create all.children: %s", err)
+		return fmt.Errorf("cannot parse config: %w", err)
 	}
-	// Iterate over the child groups and add the members to them
-	for _, childName := range children.GetAllChildren(true) {
-		members, err := children.MemberSlice(childName)
-		if err != nil {
-			log.Fatalf("Failed to generate member slice for \"%s\": %v", childName, err)
-		}
-		sjKey := fmt.Sprintf("%s.hosts", childName)
-		inventory, err = sjson.Set(inventory, sjKey, members)
-		if err != nil {
-			log.Fatal(err)
-		}
+
+	if !config.DoList() {
+		fmt.Printf("%+v\n", cfg)
+		return nil
 	}
-	fmt.Println(inventory)
+
+	vector, err := queryVector(context.Background(), cfg.URL, cfg.Query)
+	if err != nil {
+		return err
+	}
+	inventory, err := buildInventory(cfg, vector)
+	if err != nil {
+		return err
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(inventory)
 }
 
 func main() {
-	var err error
-	// The config file can only be defined via a command line flag or an Environment Variable.
-	cfgFilename := config.GetConfigFilename()
-	cfg, err = config.ParseConfig(cfgFilename)
-	if err != nil {
-		log.Fatalf("Cannot parse config: %v", err)
-	}
-	if config.DoList() {
-		makeInventory()
-	} else {
-		fmt.Printf("%+v\n", cfg)
+	if err := run(); err != nil {
+		log.Fatal(err)
 	}
 }

@@ -1,34 +1,31 @@
-// config provides flag and configuration file reading for satinv
+// Package config provides flag, environment variable and configuration file
+// handling for prominv.
 package config
 
 import (
 	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"os"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
 
-type errorConst string
-
 const (
-	defaultQuery  string = "up{job=\"node\"}"
-	defaultConfig string = "/etc/prominv/config.yml"
-	errNoPromURL         = errorConst("prometheus API URL has not been defined")
+	defaultQuery  = `up{job="node"}`
+	defaultConfig = "/etc/prominv/config.yml"
+
+	envConfig = "PROMINVCFG"
+	envQuery  = "PROMINVQUERY"
+	envURL    = "PROMINVURL"
 )
 
-func (e errorConst) Error() string {
-	return string(e)
-}
+// ErrNoPromURL is returned when no Prometheus URL is set by flag, environment or file.
+var ErrNoPromURL = errors.New("prometheus API URL has not been defined")
 
-// Flags are the command line flags
-type Flags struct {
-	Config string
-	List   bool
-	Query  string
-	URL    string
-}
-
+// Config holds the runtime configuration.
 type Config struct {
 	Query  string `yaml:"promql_query"`
 	URL    string `yaml:"prometheus_url"`
@@ -38,85 +35,95 @@ type Config struct {
 	} `yaml:"labels"`
 }
 
-var flags *Flags
+var (
+	flags struct {
+		config string
+		query  string
+		url    string
+		list   bool
+	}
+	parseOnce sync.Once
+)
 
-// ParseFlags transcribes command line flags into a struct
-func init() {
-	flags = new(Flags)
-	// Config file
-	flag.StringVar(&flags.Config, "config", "", "Config file")
-	flag.StringVar(&flags.Query, "query", "", "The PromQL query to be executed")
-	flag.StringVar(&flags.URL, "url", "", "A URL for the Prometheus API.  Something like \"https://prometheus.myorg:9090\".")
-	flag.BoolVar(&flags.List, "list", false, "Produce a full inventory to stdout")
+// parseFlags registers and parses the command line flags exactly once.
+// Every accessor calls it, so callers don't need to care about ordering.
+func parseFlags() {
+	parseOnce.Do(func() {
+		flag.StringVar(&flags.config, "config", "", "Config file")
+		flag.StringVar(&flags.query, "query", "", "The PromQL query to be executed")
+		flag.StringVar(&flags.url, "url", "", `A URL for the Prometheus API. Something like "https://prometheus.myorg:9090".`)
+		flag.BoolVar(&flags.list, "list", false, "Produce a full inventory to stdout")
+		flag.Parse()
+	})
 }
 
+// DoList reports whether the -list flag was given.
 func DoList() bool {
-	flag.Parse()
-	return flags.List
+	parseFlags()
+	return flags.list
 }
 
-// getCfgItem takes four inputs: A flag, an environment variable name, a config setting and a default.
-// It returns the highest priority input string that is populated.  Priorities are:
-// 1) Flag, 2) Environment Variable, 3) Config Setting, 4) Default
-func getCfgItem(flagVal, envName, cfgVal, defaultVal string) string {
-	if flagVal == "" {
-		if os.Getenv(envName) != "" {
-			return os.Getenv(envName)
-		} else if cfgVal != "" {
-			return cfgVal
-		} else {
-			return defaultVal
+// firstNonEmpty returns the first non-empty string, or "" if there is none.
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
 		}
 	}
-	return flagVal
+	return ""
 }
 
+// GetConfigFilename returns the config file path.
+// Priority: 1) -config flag, 2) PROMINVCFG environment variable, 3) default.
 func GetConfigFilename() string {
-	filename := getCfgItem(flags.Config, "PROMINVCFG", "", defaultConfig)
-	return filename
+	parseFlags()
+	return firstNonEmpty(flags.config, os.Getenv(envConfig), defaultConfig)
 }
 
-// ParseConfig expects a YAML formatted config file and populates a Config struct
+// loadFile decodes the YAML file into cfg. A missing or empty file is not an error.
+func loadFile(name string, cfg *Config) error {
+	f, err := os.Open(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	if err := yaml.NewDecoder(f).Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("decoding %s: %w", name, err)
+	}
+	return nil
+}
+
+// ParseConfig reads the YAML config file (if present) and applies overrides.
+// Priority for each setting: 1) flag, 2) environment variable, 3) file, 4) default.
 func ParseConfig(fileName string) (*Config, error) {
-	config := new(Config)
-	file, err := os.Open(fileName)
-	if err == nil {
-		// The config file exists and has been opened
-		defer file.Close()
-		y := yaml.NewDecoder(file)
-		errDecode := y.Decode(&config)
-		if errDecode != nil {
-			return nil, errDecode
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		// An unexpected error occurred. i.e. There was an error and it wasn't "file not found".
+	parseFlags()
+
+	cfg := new(Config)
+	if err := loadFile(fileName, cfg); err != nil {
 		return nil, err
 	}
-	defer file.Close()
-	flag.Parse()
-	// Set config defaults here
-	config.Query = getCfgItem(flags.Query, "PROMINVQUERY", config.Query, defaultQuery)
-	config.URL = getCfgItem(flags.URL, "PROMINVURL", config.URL, "")
-	if len(config.Labels.Delete) == 0 {
-		config.Labels.Delete = []string{"__name__", "instance"}
+
+	cfg.Query = firstNonEmpty(flags.query, os.Getenv(envQuery), cfg.Query, defaultQuery)
+	cfg.URL = firstNonEmpty(flags.url, os.Getenv(envURL), cfg.URL)
+	if len(cfg.Labels.Delete) == 0 {
+		cfg.Labels.Delete = []string{"__name__", "instance"}
 	}
 
-	// Config failures
-	if config.URL == "" {
-		return nil, errNoPromURL
+	if cfg.URL == "" {
+		return nil, ErrNoPromURL
 	}
-	return config, nil
+	return cfg, nil
 }
 
-// WriteConfig will create a YAML formatted config file from a Config struct
+// WriteConfig writes the config to filename as YAML.
 func (c *Config) WriteConfig(filename string) error {
 	data, err := yaml.Marshal(c)
 	if err != nil {
 		return err
 	}
-	err = os.WriteFile(filename, data, 0640)
-	if err != nil {
-		return err
-	}
-	return nil
+	return os.WriteFile(filename, data, 0o640)
 }
